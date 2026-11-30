@@ -1,0 +1,62 @@
+
+# CloudForge - Continuous Integration Pipeline
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  imageName: cloudforge-web
+  dockerfilePath: app/Dockerfile
+  buildContext: app
+
+stages:
+  - stage: Build
+    displayName: Build and Validate Docker Image
+
+    jobs:
+      - job: DockerBuild
+        displayName: Build CloudForge Application
+
+        steps:
+          - checkout: self
+
+          - script: |
+              echo "Checking CloudForge application files..."
+
+              test -f app/Dockerfile
+              test -s app/index.html
+
+              echo "Application files validated successfully."
+            displayName: Validate application files
+
+          - script: |
+              echo "Docker version:"
+              docker --version
+
+              echo "Building CloudForge Docker image..."
+
+              docker build \
+                -t $(imageName):$(Build.BuildId) \
+                -f $(dockerfilePath) \
+                $(buildContext)
+
+              echo "Docker image built successfully."
+            displayName: Build Docker image
+
+          - script: |
+              echo "Verifying Docker image..."
+
+              docker image inspect $(imageName):$(Build.BuildId)
+
+              echo "CloudForge CI build completed successfully."
+            displayName: Verify Docker image
