@@ -14,7 +14,7 @@ pool:
 
 variables:
   imageRepository: cloudforge-web
-  containerRegistry: acrforge1796040489.azurecr.io
+  containerRegistry: acrcforge1796040489.azurecr.io
   dockerfilePath: app/Dockerfile
   buildContext: app
 
@@ -31,10 +31,8 @@ stages:
 
           - script: |
               echo "Validating CloudForge application files..."
-
               test -f app/Dockerfile
               test -f app/index.html
-
               echo "Application files verified."
             displayName: Validate application files
 
@@ -61,7 +59,7 @@ stages:
                 echo "Logging in to Azure Container Registry..."
 
                 az acr login \
-                  --name acrforge1796040489
+                  --name acrcforge1796040489
 
                 echo "Pushing versioned image..."
 
