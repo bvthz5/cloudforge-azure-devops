@@ -192,3 +192,59 @@ stages:
               echo "Candidate deployment completed."
             displayName: Deploy and health-check candidate
             workingDirectory: $(Build.SourcesDirectory)
+
+
+  # ==========================================================
+  # STAGE 4: APPROVED PRODUCTION PROMOTION
+  # ==========================================================
+  - stage: DeployProduction
+    displayName: Approved Production Deployment
+
+    dependsOn:
+      - Build
+      - AgentValidation
+      - DeployCandidate
+
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+
+    jobs:
+      - deployment: PromoteCloudForgeProduction
+        displayName: Promote Candidate to Production
+
+        pool:
+          name: CloudForge-Deploy
+          demands:
+            - Agent.OS -equals Linux
+
+        environment: CloudForge-Production
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  displayName: Checkout CloudForge repository
+
+                - script: |
+                    set -eu
+
+                    echo "======================================"
+                    echo " CLOUDFORGE PRODUCTION PROMOTION"
+                    echo "======================================"
+
+                    echo "Build ID: $(Build.BuildId)"
+                    echo "Environment: CloudForge-Production"
+                    echo "Image: acrcforge1796040489.azurecr.io/cloudforge-web:$(Build.BuildId)"
+
+                    export ANSIBLE_CONFIG=/opt/cloudforge-ansible/ansible.cfg
+
+                    ansible-playbook \
+                      -i /opt/cloudforge-ansible/inventory/production.ini \
+                      ansible/playbooks/deploy-production-agent.yml \
+                      -e deployment_image_tag="$(Build.BuildId)" \
+                      -e deployment_id="$(Build.BuildId)"
+
+                    echo ""
+                    echo "Production promotion completed."
+                  displayName: Promote approved candidate using Ansible
+                  workingDirectory: $(Build.SourcesDirectory)
