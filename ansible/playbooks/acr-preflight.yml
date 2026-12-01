@@ -1,0 +1,49 @@
+---
+- name: Verify Azure identity and ACR access
+  hosts: cloudforge_dev
+  gather_facts: false
+
+  tasks:
+    - name: Authenticate using VM managed identity
+      ansible.builtin.command:
+        cmd: az login --identity
+      changed_when: false
+      no_log: true
+
+    - name: Select CloudForge Azure subscription
+      ansible.builtin.command:
+        cmd: >-
+          az account set
+          --subscription {{ azure_subscription_id }}
+      changed_when: false
+
+    - name: Authenticate Docker to Azure Container Registry
+      ansible.builtin.shell: |
+        set -o pipefail
+
+        az acr login \
+          --name {{ acr_name }} \
+          --expose-token \
+          --query accessToken \
+          --output tsv |
+        sudo docker login \
+          {{ acr_login_server }} \
+          --username 00000000-0000-0000-0000-000000000000 \
+          --password-stdin
+      args:
+        executable: /bin/bash
+      changed_when: false
+      no_log: true
+
+    - name: Pull requested CloudForge image
+      ansible.builtin.command:
+        cmd: >-
+          docker pull
+          {{ acr_login_server }}/{{ docker_image_repository }}:53
+      become: true
+      register: image_pull
+      changed_when: "'Downloaded newer image' in image_pull.stdout"
+
+    - name: Display image verification
+      ansible.builtin.debug:
+        msg: "CloudForge image tag 53 is available on the VM."

@@ -1,0 +1,90 @@
+
+---
+- name: Deploy and validate CloudForge candidate
+  hosts: cloudforge_dev
+  become: true
+  gather_facts: false
+
+  vars:
+    candidate_host_port: 8080
+    candidate_container_prefix: cloudforge-candidate
+
+  tasks:
+
+    - name: Validate deployment image tag was supplied
+      ansible.builtin.assert:
+        that:
+          - deployment_image_tag is defined
+          - deployment_image_tag | string | length > 0
+          - deployment_image_tag | string is match('^[A-Za-z0-9_.-]+$')
+        fail_msg: >-
+          Supply a valid image tag using
+          -e deployment_image_tag=TAG.
+
+    - name: Set candidate deployment details
+      ansible.builtin.set_fact:
+        candidate_image: "{{ acr_login_server }}/{{ docker_image_repository }}:{{ deployment_image_tag }}"
+        candidate_container_name: "{{ candidate_container_prefix }}-{{ deployment_image_tag }}"
+
+    - name: Verify candidate image exists locally
+      ansible.builtin.command:
+        argv:
+          - docker
+          - image
+          - inspect
+          - "{{ candidate_image }}"
+      changed_when: false
+
+    - name: Check whether candidate container already exists
+      ansible.builtin.command:
+        argv:
+          - docker
+          - container
+          - inspect
+          - "{{ candidate_container_name }}"
+      register: candidate_inspect
+      changed_when: false
+      failed_when: false
+
+    - name: Prevent accidental candidate container replacement
+      ansible.builtin.assert:
+        that:
+          - candidate_inspect.rc != 0
+        fail_msg: >-
+          Candidate container {{ candidate_container_name }} already exists.
+          Inspect it before attempting another deployment.
+
+    - name: Start candidate container on localhost port 8080
+      ansible.builtin.command:
+        argv:
+          - docker
+          - run
+          - --detach
+          - --name
+          - "{{ candidate_container_name }}"
+          - --restart=no
+          - --publish
+          - "127.0.0.1:{{ candidate_host_port }}:80"
+          - "{{ candidate_image }}"
+      register: candidate_run
+      changed_when: true
+
+    - name: Wait for candidate application HTTP response
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ candidate_host_port }}/"
+        method: GET
+        status_code: 200
+        return_content: true
+      register: candidate_health
+      retries: 10
+      delay: 3
+      until: candidate_health.status == 200
+
+    - name: Display candidate deployment result
+      ansible.builtin.debug:
+        msg:
+          - "Candidate deployment successful."
+          - "Image: {{ candidate_image }}"
+          - "Container: {{ candidate_container_name }}"
+          - "HTTP status: {{ candidate_health.status }}"
+          - "Production container has not been modified."

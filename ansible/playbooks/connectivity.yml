@@ -1,0 +1,35 @@
+---
+- name: Verify CloudForge development VM connectivity
+  hosts: cloudforge_dev
+  gather_facts: true
+
+  tasks:
+    - name: Display VM hostname
+      ansible.builtin.debug:
+        msg: >-
+          Connected to {{ inventory_hostname }}
+          ({{ ansible_facts['hostname'] }})
+
+    - name: Check Docker service
+      ansible.builtin.command:
+        cmd: systemctl is-active docker
+      register: docker_status
+      changed_when: false
+      become: true
+
+    - name: Display Docker service status
+      ansible.builtin.debug:
+        msg: "Docker service status: {{ docker_status.stdout }}"
+
+    - name: Check existing CloudForge container
+      ansible.builtin.command:
+        cmd: docker inspect --format={{ '{{' }}.State.Status{{ '}}' }} cloudforge-app
+      register: cloudforge_container
+      changed_when: false
+      become: true
+
+    - name: Display existing application status
+      ansible.builtin.debug:
+        msg: >-
+          Existing CloudForge container:
+          {{ cloudforge_container.stdout }}

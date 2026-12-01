@@ -1,0 +1,260 @@
+
+---
+- name: Safely promote CloudForge candidate to production
+  hosts: cloudforge_dev
+  become: true
+  gather_facts: false
+  serial: 1
+
+  vars:
+    production_container: cloudforge-app
+    candidate_container: "cloudforge-candidate-{{ deployment_image_tag }}"
+
+    candidate_host_port: 8080
+    production_host_port: 80
+
+    new_image: "{{ acr_login_server }}/{{ docker_image_repository }}:{{ deployment_image_tag }}"
+
+  tasks:
+
+    - name: Validate deployment parameters
+      ansible.builtin.assert:
+        that:
+          - deployment_image_tag is defined
+          - deployment_image_tag | string is match('^[A-Za-z0-9_.-]+$')
+          - deployment_id is defined
+          - deployment_id | string is match('^[A-Za-z0-9_.-]+$')
+        fail_msg: >-
+          Supply both deployment parameters:
+          -e deployment_image_tag=54 -e deployment_id=20261201-01
+
+    - name: Inspect current production container
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - "{{ production_container }}"
+      register: production_inspect
+      changed_when: false
+
+    - name: Read current production configuration
+      ansible.builtin.set_fact:
+        production_data: "{{ (production_inspect.stdout | from_json)[0] }}"
+        current_image: "{{ (production_inspect.stdout | from_json)[0].Config.Image }}"
+
+    - name: Extract current production image tag
+      ansible.builtin.set_fact:
+        current_image_tag: "{{ current_image.split(':')[-1] }}"
+
+    - name: Build unique rollback container name
+      ansible.builtin.set_fact:
+        rollback_container: "cloudforge-app-rollback-{{ current_image_tag }}-{{ deployment_id }}"
+
+    - name: Verify production is in the expected state
+      ansible.builtin.assert:
+        that:
+          - production_data.State.Running
+          - current_image.startswith(acr_login_server ~ '/' ~ docker_image_repository ~ ':')
+          - current_image != new_image
+          - production_data.HostConfig.RestartPolicy.Name == 'unless-stopped'
+        fail_msg: >-
+          Production is not in the expected state.
+          Deployment aborted without intentionally modifying production.
+
+    - name: Inspect candidate container
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - "{{ candidate_container }}"
+      register: candidate_inspect
+      changed_when: false
+
+    - name: Read candidate configuration
+      ansible.builtin.set_fact:
+        candidate_data: "{{ (candidate_inspect.stdout | from_json)[0] }}"
+
+    - name: Verify candidate image, state and port
+      ansible.builtin.assert:
+        that:
+          - candidate_data.State.Running
+          - candidate_data.Config.Image == new_image
+          - candidate_data.HostConfig.PortBindings['80/tcp'][0].HostPort == '8080'
+          - candidate_data.HostConfig.PortBindings['80/tcp'][0].HostIp == '127.0.0.1'
+        fail_msg: "Candidate is not the expected running image on localhost port 8080."
+
+    - name: Verify candidate HTTP health
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ candidate_host_port }}/"
+        method: GET
+        status_code: 200
+        return_content: true
+      register: candidate_health
+      retries: 5
+      delay: 3
+      until: candidate_health.status == 200
+
+    - name: Check rollback container name is unused
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - "{{ rollback_container }}"
+      register: rollback_inspect
+      changed_when: false
+      failed_when: false
+
+    - name: Refuse to overwrite an existing rollback container
+      ansible.builtin.assert:
+        that:
+          - rollback_inspect.rc != 0
+        fail_msg: >-
+          Rollback container {{ rollback_container }} already exists.
+          No production changes were made.
+
+    - name: Promote candidate to production
+      block:
+
+        - name: Stop existing production container
+          ansible.builtin.command:
+            argv:
+              - docker
+              - stop
+              - "{{ production_container }}"
+          changed_when: true
+
+        - name: Preserve previous production container
+          ansible.builtin.command:
+            argv:
+              - docker
+              - rename
+              - "{{ production_container }}"
+              - "{{ rollback_container }}"
+          changed_when: true
+
+        - name: Start new production container
+          ansible.builtin.command:
+            argv:
+              - docker
+              - run
+              - --detach
+              - --name
+              - "{{ production_container }}"
+              - --restart
+              - unless-stopped
+              - --publish
+              - "80:80"
+              - "{{ new_image }}"
+          changed_when: true
+
+        - name: Verify new production HTTP health
+          ansible.builtin.uri:
+            url: "http://127.0.0.1/"
+            method: GET
+            status_code: 200
+            return_content: true
+          register: production_health
+          retries: 10
+          delay: 3
+          until: production_health.status == 200
+
+        - name: Report successful production deployment
+          ansible.builtin.debug:
+            msg:
+              - "CloudForge production deployment successful."
+              - "New image: {{ new_image }}"
+              - "HTTP status: {{ production_health.status }}"
+              - "Previous production preserved as {{ rollback_container }}."
+
+      rescue:
+
+        - name: Inspect production container after deployment failure
+          ansible.builtin.command:
+            argv:
+              - docker
+              - inspect
+              - "{{ production_container }}"
+          register: failed_production_inspect
+          changed_when: false
+          failed_when: false
+
+        - name: Remove failed new production container if present
+          ansible.builtin.command:
+            argv:
+              - docker
+              - rm
+              - --force
+              - "{{ production_container }}"
+          when:
+            - failed_production_inspect.rc == 0
+            - (failed_production_inspect.stdout | from_json)[0].Config.Image == new_image
+          changed_when: true
+
+        - name: Inspect preserved rollback container
+          ansible.builtin.command:
+            argv:
+              - docker
+              - inspect
+              - "{{ rollback_container }}"
+          register: failed_rollback_inspect
+          changed_when: false
+          failed_when: false
+
+        - name: Inspect production name before restoration
+          ansible.builtin.command:
+            argv:
+              - docker
+              - inspect
+              - "{{ production_container }}"
+          register: production_name_inspect
+          changed_when: false
+          failed_when: false
+
+        - name: Restore previous production container name
+          ansible.builtin.command:
+            argv:
+              - docker
+              - rename
+              - "{{ rollback_container }}"
+              - "{{ production_container }}"
+          when:
+            - failed_rollback_inspect.rc == 0
+            - production_name_inspect.rc != 0
+          changed_when: true
+
+        - name: Inspect restored production container
+          ansible.builtin.command:
+            argv:
+              - docker
+              - inspect
+              - "{{ production_container }}"
+          register: restored_production_inspect
+          changed_when: false
+          failed_when: false
+
+        - name: Restart previous production if it is stopped
+          ansible.builtin.command:
+            argv:
+              - docker
+              - start
+              - "{{ production_container }}"
+          when:
+            - restored_production_inspect.rc == 0
+            - not (restored_production_inspect.stdout | from_json)[0].State.Running
+          changed_when: true
+
+        - name: Verify restored production HTTP health
+          ansible.builtin.uri:
+            url: "http://127.0.0.1/"
+            method: GET
+            status_code: 200
+          register: rollback_health
+          retries: 10
+          delay: 3
+          until: rollback_health.status == 200
+
+        - name: Report deployment failure and rollback
+          ansible.builtin.fail:
+            msg: >-
+              New production deployment failed.
+              The previous production container has been restored and health-checked.

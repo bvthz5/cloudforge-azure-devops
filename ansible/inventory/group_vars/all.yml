@@ -1,0 +1,16 @@
+---
+project_name: cloudforge
+
+azure_subscription_id: "5521245e-d180-4171-8e47-7ddf12f0f3ef"
+
+acr_name: acrcforge1796040489
+acr_login_server: acrcforge1796040489.azurecr.io
+
+docker_image_repository: cloudforge-web
+docker_container_name: cloudforge-app
+
+application_port: 80
+container_port: 80
+
+azure_resource_group: rg-cloudforge-dev
+azure_location: centralindia
