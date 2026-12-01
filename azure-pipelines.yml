@@ -1,7 +1,7 @@
 
 # ============================================================
 # CloudForge - Azure DevOps CI Pipeline
-# Build Docker image and push it to Azure Container Registry
+# Build Docker image, push to ACR, validate private agent
 # ============================================================
 
 trigger:
@@ -15,7 +15,7 @@ pr:
       - main
 
 # ------------------------------------------------------------
-# Build Agent
+# Default Build Agent
 # ------------------------------------------------------------
 pool:
   vmImage: ubuntu-latest
@@ -36,28 +36,22 @@ variables:
 stages:
 
   # ==========================================================
-  # BUILD STAGE
+  # STAGE 1: BUILD AND PUSH
   # ==========================================================
   - stage: Build
     displayName: Build and Push CloudForge Image
 
     jobs:
-
       - job: DockerBuildPush
         displayName: Build and Push Docker Image
 
         steps:
-
-          # --------------------------------------------------
-          # 1. Checkout Source Code
-          # --------------------------------------------------
           - checkout: self
             displayName: Checkout source code
 
-          # --------------------------------------------------
-          # 2. Validate Application Files
-          # --------------------------------------------------
           - script: |
+              set -e
+
               echo "======================================"
               echo " Validating CloudForge application"
               echo "======================================"
@@ -70,9 +64,6 @@ stages:
               echo "Application validation successful."
             displayName: Validate application files
 
-          # --------------------------------------------------
-          # 3. Build Docker Image
-          # --------------------------------------------------
           - task: Docker@2
             displayName: Build Docker image
             inputs:
@@ -84,12 +75,8 @@ stages:
                 $(Build.BuildId)
                 latest
 
-          # --------------------------------------------------
-          # 4. Login to Azure and Push Image to ACR
-          # --------------------------------------------------
           - task: AzureCLI@2
             displayName: Login to Azure and push image to ACR
-
             inputs:
               azureSubscription: sc-cloudforge-acr
               scriptType: bash
@@ -98,33 +85,91 @@ stages:
               inlineScript: |
                 set -e
 
-                echo "======================================"
-                echo " Logging in to Azure Container Registry"
-                echo "======================================"
+                echo "Logging in to Azure Container Registry..."
 
                 az acr login \
                   --name acrcforge1796040489
 
-                echo "ACR login successful."
-
-                echo "======================================"
-                echo " Pushing versioned Docker image"
-                echo "======================================"
+                echo "Pushing versioned Docker image..."
 
                 docker push \
                   $(containerRegistry)/$(imageRepository):$(Build.BuildId)
 
-                echo "Versioned image pushed successfully."
-
-                echo "======================================"
-                echo " Pushing latest Docker image"
-                echo "======================================"
+                echo "Pushing latest Docker image..."
 
                 docker push \
                   $(containerRegistry)/$(imageRepository):latest
 
-                echo "Latest image pushed successfully."
+                echo "CloudForge CI build completed successfully."
 
-                echo "======================================"
-                echo " CloudForge CI Pipeline Completed"
-                echo "======================================"
+  # ==========================================================
+  # STAGE 2: PRIVATE DEPLOYMENT AGENT VALIDATION
+  # ==========================================================
+  - stage: AgentValidation
+    displayName: Validate Private Deployment Agent
+
+    dependsOn: Build
+    condition: succeeded()
+
+    jobs:
+      - job: ValidateDeploymentAgent
+        displayName: Validate CloudForge Linux Agent
+
+        pool:
+          name: CloudForge-Deploy
+          demands:
+            - Agent.OS -equals Linux
+
+        steps:
+          - checkout: none
+
+          - script: |
+              set -eu
+
+              echo "======================================"
+              echo " CLOUDFORGE DEPLOYMENT AGENT TEST"
+              echo "======================================"
+
+              echo ""
+              echo "1. Linux identity"
+              whoami
+              id
+
+              echo ""
+              echo "2. Hostname"
+              hostname
+
+              echo ""
+              echo "3. Operating system"
+              cat /etc/os-release
+
+              echo ""
+              echo "4. Python version"
+              python3 --version
+
+              echo ""
+              echo "5. Ansible version"
+              ansible --version
+
+              echo ""
+              echo "6. Azure CLI version"
+              az --version
+
+              echo ""
+              echo "7. SSH client version"
+              ssh -V
+
+              echo ""
+              echo "8. Docker client version"
+              docker --version
+
+              echo ""
+              echo "9. Available disk space"
+              df -h /
+
+              echo ""
+              echo "======================================"
+              echo " PRIVATE AGENT VALIDATION PASSED"
+              echo "======================================"
+
+            displayName: Validate Linux and DevOps tools
