@@ -14,20 +14,28 @@
     production_container: cloudforge-app
     candidate_container: "cloudforge-candidate-{{ deployment_image_tag }}"
 
-    candidate_host_port: 8081
+    candidate_host_port: "{{ 20000 + ((deployment_image_tag | int) % 40000) }}"
     production_host_port: 80
 
     new_image: "{{ acr_login_server }}/{{ docker_image_repository }}:{{ deployment_image_tag }}"
 
   tasks:
+    # --------------------------------------------------
+    # 1. VALIDATE DEPLOYMENT PARAMETERS
+    # --------------------------------------------------
+
     - name: Validate deployment parameters
       ansible.builtin.assert:
         that:
           - deployment_image_tag is defined
-          - deployment_image_tag | string is match('^[A-Za-z0-9_.-]+$')
+          - deployment_image_tag | string is match('^[0-9]+$')
           - deployment_id is defined
           - deployment_id | string is match('^[A-Za-z0-9_.-]+$')
-        fail_msg: "Supply valid deployment_image_tag and deployment_id values."
+        fail_msg: "Supply a numeric deployment_image_tag and valid deployment_id."
+
+    # --------------------------------------------------
+    # 2. INSPECT CURRENT PRODUCTION
+    # --------------------------------------------------
 
     - name: Inspect current production container
       ansible.builtin.command:
@@ -51,6 +59,10 @@
       ansible.builtin.set_fact:
         rollback_container: "cloudforge-app-rollback-{{ current_image_tag }}-{{ deployment_id }}"
 
+    # --------------------------------------------------
+    # 3. VALIDATE PRODUCTION STATE
+    # --------------------------------------------------
+
     - name: Verify production is in expected state
       ansible.builtin.assert:
         that:
@@ -58,7 +70,12 @@
           - current_image.startswith(acr_login_server ~ '/' ~ docker_image_repository ~ ':')
           - current_image != new_image
           - production_data.HostConfig.RestartPolicy.Name == 'unless-stopped'
+          - production_data.HostConfig.PortBindings['80/tcp'][0].HostPort == '80'
         fail_msg: "Production is not in the expected state. Promotion aborted."
+
+    # --------------------------------------------------
+    # 4. INSPECT CANDIDATE
+    # --------------------------------------------------
 
     - name: Inspect candidate container
       ansible.builtin.command:
@@ -78,9 +95,13 @@
         that:
           - candidate_data.State.Running
           - candidate_data.Config.Image == new_image
-          - candidate_data.HostConfig.PortBindings['80/tcp'][0].HostPort == '8081'
+          - candidate_data.HostConfig.PortBindings['80/tcp'][0].HostPort == candidate_host_port | string
           - candidate_data.HostConfig.PortBindings['80/tcp'][0].HostIp == '127.0.0.1'
-        fail_msg: "Candidate is not the expected running image on localhost port 8081."
+        fail_msg: "Candidate is not the expected running image on localhost port {{ candidate_host_port }}."
+
+    # --------------------------------------------------
+    # 5. CANDIDATE HEALTH CHECK
+    # --------------------------------------------------
 
     - name: Verify candidate HTTP health
       ansible.builtin.uri:
@@ -92,6 +113,10 @@
       retries: 5
       delay: 3
       until: candidate_health.status == 200
+
+    # --------------------------------------------------
+    # 6. CHECK ROLLBACK CONTAINER NAME
+    # --------------------------------------------------
 
     - name: Check rollback container name is unused
       ansible.builtin.command:
@@ -108,6 +133,10 @@
         that:
           - rollback_inspect.rc != 0
         fail_msg: "Rollback container already exists. No production changes made."
+
+    # --------------------------------------------------
+    # 7. PROMOTE CANDIDATE TO PRODUCTION
+    # --------------------------------------------------
 
     - name: Promote candidate to production
       block:
@@ -140,13 +169,17 @@
               - --restart
               - unless-stopped
               - --publish
-              - "80:80"
+              - "{{ production_host_port }}:80"
               - "{{ new_image }}"
           changed_when: true
 
+        # --------------------------------------------------
+        # 8. VERIFY NEW PRODUCTION
+        # --------------------------------------------------
+
         - name: Verify new production HTTP health
           ansible.builtin.uri:
-            url: "http://127.0.0.1/"
+            url: "http://127.0.0.1:{{ production_host_port }}/"
             method: GET
             status_code: 200
             return_content: true
@@ -155,13 +188,35 @@
           delay: 3
           until: production_health.status == 200
 
+        - name: Inspect newly deployed production container
+          ansible.builtin.command:
+            argv:
+              - docker
+              - inspect
+              - "{{ production_container }}"
+          register: new_production_inspect
+          changed_when: false
+
+        - name: Validate new production container
+          ansible.builtin.assert:
+            that:
+              - (new_production_inspect.stdout | from_json)[0].State.Running
+              - (new_production_inspect.stdout | from_json)[0].Config.Image == new_image
+              - (new_production_inspect.stdout | from_json)[0].HostConfig.RestartPolicy.Name == 'unless-stopped'
+            fail_msg: "New production container validation failed."
+
         - name: Report successful production deployment
           ansible.builtin.debug:
             msg:
               - "CloudForge production deployment successful."
               - "New image: {{ new_image }}"
+              - "Production container: {{ production_container }}"
               - "HTTP status: {{ production_health.status }}"
               - "Previous production preserved as {{ rollback_container }}."
+
+      # --------------------------------------------------
+      # 9. AUTOMATIC ROLLBACK ON FAILURE
+      # --------------------------------------------------
 
       rescue:
 
@@ -242,7 +297,7 @@
 
         - name: Verify restored production HTTP health
           ansible.builtin.uri:
-            url: "http://127.0.0.1/"
+            url: "http://127.0.0.1:{{ production_host_port }}/"
             method: GET
             status_code: 200
           register: rollback_health

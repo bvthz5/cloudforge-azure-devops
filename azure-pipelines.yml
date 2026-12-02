@@ -1,7 +1,7 @@
 
 # ============================================================
 # CloudForge - Azure DevOps CI/CD Pipeline
-# Build, push and deploy candidate through private agent
+# Build, Push, Candidate Deployment and Approved Production
 # ============================================================
 
 trigger:
@@ -14,43 +14,68 @@ pr:
     include:
       - main
 
+# ============================================================
+# GLOBAL VARIABLES
+# ============================================================
+
 variables:
   imageRepository: cloudforge-web
   containerRegistry: acrcforge1796040489.azurecr.io
   dockerfilePath: app/Dockerfile
   buildContext: app
 
+# ============================================================
+# PIPELINE STAGES
+# ============================================================
+
 stages:
 
   # ==========================================================
-  # STAGE 1: BUILD AND PUSH
+  # STAGE 1: BUILD AND PUSH DOCKER IMAGE
   # ==========================================================
+
   - stage: Build
     displayName: Build and Push CloudForge Image
 
     jobs:
       - job: DockerBuildPush
         displayName: Build and Push Docker Image
+
         pool:
           vmImage: ubuntu-latest
 
         steps:
+
           - checkout: self
             displayName: Checkout source code
+
+          # --------------------------------------------
+          # Validate application files
+          # --------------------------------------------
 
           - script: |
               set -eu
 
-              echo "Validating CloudForge application"
+              echo "======================================"
+              echo " CLOUDFORGE APPLICATION VALIDATION"
+              echo "======================================"
 
               test -f app/Dockerfile
               test -f app/index.html
 
+              echo "Dockerfile found."
+              echo "Application HTML found."
               echo "Application validation successful."
+
             displayName: Validate application files
+
+          # --------------------------------------------
+          # Build Docker image
+          # --------------------------------------------
 
           - task: Docker@2
             displayName: Build Docker image
+
             inputs:
               command: build
               repository: $(containerRegistry)/$(imageRepository)
@@ -60,14 +85,26 @@ stages:
                 $(Build.BuildId)
                 latest
 
+          # --------------------------------------------
+          # Push image only from main
+          # --------------------------------------------
+
           - task: AzureCLI@2
             displayName: Push image to Azure Container Registry
+
+            condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+
             inputs:
               azureSubscription: sc-cloudforge-acr
               scriptType: bash
               scriptLocation: inlineScript
+
               inlineScript: |
                 set -eu
+
+                echo "======================================"
+                echo " PUSHING IMAGE TO AZURE ACR"
+                echo "======================================"
 
                 az acr login --name acrcforge1796040489
 
@@ -82,11 +119,13 @@ stages:
   # ==========================================================
   # STAGE 2: PRIVATE DEPLOYMENT AGENT VALIDATION
   # ==========================================================
+
   - stage: AgentValidation
     displayName: Validate Private Deployment Agent
 
     dependsOn: Build
-    condition: succeeded()
+
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
 
     jobs:
       - job: ValidateDeploymentAgent
@@ -98,47 +137,62 @@ stages:
             - Agent.OS -equals Linux
 
         steps:
+
           - checkout: none
 
           - script: |
               set -eu
 
-              echo "=== CloudForge deployment agent ==="
+              echo "======================================"
+              echo " CLOUDFORGE DEPLOYMENT AGENT"
+              echo "======================================"
 
+              echo ""
               echo "Linux identity"
               whoami
               id
 
+              echo ""
               echo "Hostname"
               hostname
 
+              echo ""
               echo "Operating system"
               cat /etc/os-release
 
+              echo ""
               echo "Python"
               python3 --version
 
+              echo ""
               echo "Ansible"
               ansible --version
 
+              echo ""
               echo "Azure CLI"
               az --version
 
+              echo ""
               echo "SSH"
               ssh -V
 
+              echo ""
               echo "Docker"
               docker --version
 
+              echo ""
               echo "Disk space"
               df -h /
 
+              echo ""
               echo "Private agent validation passed."
+
             displayName: Validate Linux and DevOps tools
 
   # ==========================================================
-  # STAGE 3: DEPLOY CANDIDATE
+  # STAGE 3: CANDIDATE DEPLOYMENT
   # ==========================================================
+
   - stage: DeployCandidate
     displayName: Deploy Candidate Through Private Agent
 
@@ -146,7 +200,7 @@ stages:
       - Build
       - AgentValidation
 
-    condition: succeeded()
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
 
     jobs:
       - job: AnsibleCandidateDeployment
@@ -158,6 +212,7 @@ stages:
             - Agent.OS -equals Linux
 
         steps:
+
           - checkout: self
             displayName: Checkout CloudForge repository
 
@@ -170,6 +225,7 @@ stages:
 
               echo "Build ID: $(Build.BuildId)"
               echo "Agent: $(Agent.Name)"
+              echo "Image: $(containerRegistry)/$(imageRepository):$(Build.BuildId)"
 
               echo ""
               echo "Checking Ansible configuration"
@@ -190,13 +246,14 @@ stages:
 
               echo ""
               echo "Candidate deployment completed."
+
             displayName: Deploy and health-check candidate
             workingDirectory: $(Build.SourcesDirectory)
-
 
   # ==========================================================
   # STAGE 4: APPROVED PRODUCTION PROMOTION
   # ==========================================================
+
   - stage: DeployProduction
     displayName: Approved Production Deployment
 
@@ -222,6 +279,7 @@ stages:
           runOnce:
             deploy:
               steps:
+
                 - checkout: self
                   displayName: Checkout CloudForge repository
 
@@ -234,9 +292,19 @@ stages:
 
                     echo "Build ID: $(Build.BuildId)"
                     echo "Environment: CloudForge-Production"
-                    echo "Image: acrcforge1796040489.azurecr.io/cloudforge-web:$(Build.BuildId)"
+                    echo "Image: $(containerRegistry)/$(imageRepository):$(Build.BuildId)"
+
+                    echo ""
+                    echo "Checking production playbook"
+
+                    test -f /opt/cloudforge-ansible/ansible.cfg
+                    test -f /opt/cloudforge-ansible/inventory/production.ini
+                    test -f ansible/playbooks/deploy-production-agent.yml
 
                     export ANSIBLE_CONFIG=/opt/cloudforge-ansible/ansible.cfg
+
+                    echo ""
+                    echo "Starting approved production promotion"
 
                     ansible-playbook \
                       -i /opt/cloudforge-ansible/inventory/production.ini \
@@ -246,5 +314,6 @@ stages:
 
                     echo ""
                     echo "Production promotion completed."
+
                   displayName: Promote approved candidate using Ansible
                   workingDirectory: $(Build.SourcesDirectory)

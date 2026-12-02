@@ -11,24 +11,35 @@
     AZURE_CONFIG_DIR: /home/cloudforge-deploy/.azure
 
   vars:
-    candidate_host_port: 8081
-    candidate_container_prefix: cloudforge-candidate
+    candidate_container_name: "cloudforge-candidate-{{ deployment_image_tag }}"
+    candidate_host_port: "{{ 20000 + ((deployment_image_tag | int) % 40000) }}"
+    candidate_image: "{{ acr_login_server }}/{{ docker_image_repository }}:{{ deployment_image_tag }}"
 
   tasks:
     - name: Validate deployment image tag
       ansible.builtin.assert:
         that:
           - deployment_image_tag is defined
-          - deployment_image_tag | string | length > 0
-          - deployment_image_tag | string is match('^[A-Za-z0-9_.-]+$')
-        fail_msg: "Supply a valid deployment_image_tag."
+          - deployment_image_tag | string is match('^[0-9]+$')
+        fail_msg: "A numeric Azure Pipeline Build ID is required."
 
-    - name: Set candidate deployment details
-      ansible.builtin.set_fact:
-        candidate_image: "{{ acr_login_server }}/{{ docker_image_repository }}:{{ deployment_image_tag }}"
-        candidate_container_name: "{{ candidate_container_prefix }}-{{ deployment_image_tag }}"
+    - name: Verify production container
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - cloudforge-app
+      register: production_inspect
+      changed_when: false
 
-    - name: Authenticate production account with Azure managed identity
+    - name: Protect production
+      ansible.builtin.assert:
+        that:
+          - (production_inspect.stdout | from_json)[0].State.Running
+          - (production_inspect.stdout | from_json)[0].Config.Image.startswith(acr_login_server ~ '/' ~ docker_image_repository ~ ':')
+        fail_msg: "Production is not healthy or does not use the expected image."
+
+    - name: Authenticate with Azure managed identity
       ansible.builtin.command:
         argv:
           - az
@@ -48,7 +59,7 @@
           - "{{ azure_subscription_id }}"
       changed_when: false
 
-    - name: Authenticate Docker with Azure Container Registry
+    - name: Authenticate Docker with ACR
       ansible.builtin.command:
         argv:
           - az
@@ -58,65 +69,117 @@
           - "{{ acr_name }}"
       changed_when: false
 
-    - name: Pull candidate image from ACR
+    - name: Pull candidate image
       ansible.builtin.command:
         argv:
           - docker
           - pull
           - "{{ candidate_image }}"
-      register: image_pull
-      changed_when: "'Downloaded newer image' in image_pull.stdout or 'Pull complete' in image_pull.stdout"
+      changed_when: true
 
-    - name: Check whether candidate container already exists
+    - name: Check whether this candidate already exists
       ansible.builtin.command:
         argv:
           - docker
           - container
-          - inspect
-          - "{{ candidate_container_name }}"
-      register: candidate_inspect
+          - ls
+          - --all
+          - --quiet
+          - --filter
+          - "name=^/{{ candidate_container_name }}$"
+      register: existing_candidate
       changed_when: false
-      failed_when: false
 
-    - name: Prevent accidental candidate container replacement
+    - name: Refuse to overwrite an existing candidate
       ansible.builtin.assert:
         that:
-          - candidate_inspect.rc != 0
-        fail_msg: >-
-          Candidate {{ candidate_container_name }} already exists.
-          Inspect it before attempting another deployment.
+          - existing_candidate.stdout | trim | length == 0
+        fail_msg: "Candidate already exists. Inspect it before retrying this build."
 
-    - name: Start candidate container on localhost port 8081
+    - name: Check whether candidate port is already in use
       ansible.builtin.command:
         argv:
           - docker
-          - run
-          - --detach
-          - --name
-          - "{{ candidate_container_name }}"
-          - --restart=no
-          - --publish
-          - "127.0.0.1:{{ candidate_host_port }}:80"
-          - "{{ candidate_image }}"
-      register: candidate_run
-      changed_when: true
+          - container
+          - ls
+          - --quiet
+          - --filter
+          - "publish={{ candidate_host_port }}"
+      register: port_container
+      changed_when: false
 
-    - name: Wait for candidate application HTTP response
-      ansible.builtin.uri:
-        url: "http://127.0.0.1:{{ candidate_host_port }}/"
-        method: GET
-        status_code: 200
-        return_content: true
-      register: candidate_health
-      retries: 10
-      delay: 3
-      until: candidate_health.status == 200
+    - name: Ensure candidate port is available
+      ansible.builtin.assert:
+        that:
+          - port_container.stdout | trim | length == 0
+        fail_msg: "Candidate port {{ candidate_host_port }} is already in use."
 
-    - name: Report candidate deployment result
+    - name: Deploy and validate candidate
+      block:
+        - name: Start candidate container
+          ansible.builtin.command:
+            argv:
+              - docker
+              - run
+              - --detach
+              - --name
+              - "{{ candidate_container_name }}"
+              - --restart=no
+              - --publish
+              - "127.0.0.1:{{ candidate_host_port }}:80"
+              - "{{ candidate_image }}"
+          changed_when: true
+
+        - name: Wait for candidate HTTP health
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ candidate_host_port }}/"
+            method: GET
+            status_code: 200
+            return_content: true
+          register: candidate_health
+          retries: 10
+          delay: 3
+          until: candidate_health.status == 200
+
+        - name: Inspect candidate container
+          ansible.builtin.command:
+            argv:
+              - docker
+              - inspect
+              - "{{ candidate_container_name }}"
+          register: candidate_inspect
+          changed_when: false
+
+        - name: Validate candidate configuration
+          ansible.builtin.assert:
+            that:
+              - (candidate_inspect.stdout | from_json)[0].State.Running
+              - (candidate_inspect.stdout | from_json)[0].Config.Image == candidate_image
+              - (candidate_inspect.stdout | from_json)[0].HostConfig.PortBindings['80/tcp'][0].HostPort == candidate_host_port | string
+              - (candidate_inspect.stdout | from_json)[0].HostConfig.PortBindings['80/tcp'][0].HostIp == '127.0.0.1'
+            fail_msg: "Candidate container configuration is incorrect."
+
+      rescue:
+        - name: Remove failed candidate container
+          ansible.builtin.command:
+            argv:
+              - docker
+              - rm
+              - --force
+              - "{{ candidate_container_name }}"
+          failed_when: false
+          changed_when: true
+
+        - name: Report candidate deployment failure
+          ansible.builtin.fail:
+            msg: "Candidate deployment failed. Production and previous candidates were not modified."
+
+    - name: Report successful candidate deployment
       ansible.builtin.debug:
         msg:
-          - "Candidate deployment successful."
+          - "CloudForge candidate deployment successful."
           - "Image: {{ candidate_image }}"
           - "Container: {{ candidate_container_name }}"
+          - "Host port: 127.0.0.1:{{ candidate_host_port }}"
           - "HTTP status: {{ candidate_health.status }}"
           - "Production container was not modified."
